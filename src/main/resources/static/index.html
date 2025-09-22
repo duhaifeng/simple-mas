@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LangChain4j + Ollama (qwen3:4b) 流式聊天演示</title>
+  <style>
+    :root {
+      --bg: #0f172a; --panel: #111827; --text: #e5e7eb; --muted: #9ca3af; --accent: #22c55e; --danger: #ef4444; --border: #1f2937; --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+    }
+    [data-theme="light"] {
+      --bg: #f8fafc; --panel: #ffffff; --text: #0f172a; --muted: #475569; --accent: #16a34a; --danger: #dc2626; --border: #e2e8f0;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--text); font-family: system-ui, -apple-system, Segoe UI, Roboto, Noto Sans, Ubuntu, Cantarell, Helvetica Neue, Arial; min-height: 100vh; }
+    header { padding: 16px; border-bottom: 1px solid var(--border); background: var(--panel); position: sticky; top: 0; z-index: 10; }
+    header .bar { max-width: 960px; margin: 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    header h1 { margin: 0; font-size: 16px; }
+    .tools { display: flex; gap: 8px; align-items: center; }
+    .btn { appearance: none; border: 1px solid var(--border); background: var(--panel); color: var(--text); padding: 8px 12px; border-radius: 10px; cursor: pointer; }
+    .btn.primary { background: var(--accent); color: #052e14; border-color: #16a34a33; }
+    .btn.danger { background: var(--danger); color: #fff; border-color: #dc262633; }
+    .btn:disabled { opacity: .6; cursor: not-allowed; }
+    main { max-width: 960px; margin: 0 auto; padding: 16px; display: grid; gap: 16px; }
+    .chat { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; min-height: 60vh; display: flex; flex-direction: column; overflow: hidden; }
+    .msgs { padding: 16px; flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
+    .msg { display: flex; gap: 10px; }
+    .msg .bubble { padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; max-width: 80%; white-space: pre-wrap; word-wrap: break-word; }
+    .msg.user { justify-content: flex-end; }
+    .msg.user .bubble { background: #0ea5e9; color: #082f49; border-color: #0284c733; }
+    [data-theme="light"] .msg.user .bubble { background: #0284c7; color: #ecfeff; }
+    .msg.assistant .bubble { background: #0b1023; border-color: var(--border); color: var(--text); }
+    [data-theme="light"] .msg.assistant .bubble { background: #f1f5f9; }
+    .composer { border-top: 1px solid var(--border); padding: 12px; display: grid; gap: 8px; }
+    .composer .row { display: flex; gap: 8px; }
+    textarea { flex: 1; resize: vertical; min-height: 60px; border-radius: 10px; border: 1px solid var(--border); background: transparent; color: var(--text); padding: 10px 12px; font-size: 14px; }
+    textarea:focus { outline: none; box-shadow: 0 0 0 3px rgba(51,65,85,.35); }
+    .status { color: var(--muted); font-size: 12px; padding: 0 12px 8px; }
+    .final { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 12px; }
+    .final h3 { margin: 0 0 8px; font-size: 14px; color: var(--muted); }
+    .final pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: var(--mono); }
+  </style>
+  <script>
+    let es = null;
+    let sessionId = localStorage.getItem('sessionId');
+    if (!sessionId) {
+      sessionId = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : (Date.now() + '-' + Math.random().toString(16).slice(2));
+      localStorage.setItem('sessionId', sessionId);
+    }
+
+    function switchTheme() {
+      const cur = document.body.getAttribute('data-theme') || 'dark';
+      const next = cur === 'dark' ? 'light' : 'dark';
+      document.body.setAttribute('data-theme', next);
+      localStorage.setItem('theme', next);
+    }
+    (function initTheme(){
+      const t = localStorage.getItem('theme') || 'dark';
+      document.body.setAttribute('data-theme', t);
+    })();
+
+    function addMessage(role, text) {
+      const box = document.getElementById('messages');
+      const row = document.createElement('div');
+      row.className = 'msg ' + role;
+      const bubble = document.createElement('div');
+      bubble.className = 'bubble';
+      bubble.textContent = text || '';
+      row.appendChild(bubble);
+      box.appendChild(row);
+      box.scrollTop = box.scrollHeight;
+      return bubble; // return node to append tokens
+    }
+
+    function startStream() {
+      const promptEl = document.getElementById('prompt');
+      const statusEl = document.getElementById('status');
+      const startBtn = document.getElementById('start');
+      const stopBtn = document.getElementById('stop');
+      const copyBtn = document.getElementById('copy');
+      const finalEl = document.getElementById('final');
+
+      const prompt = promptEl.value.trim();
+      if (!prompt) { alert('请输入 Prompt'); return; }
+
+      // UI state
+      startBtn.disabled = true; stopBtn.disabled = false; copyBtn.disabled = true; finalEl.textContent = '';
+      statusEl.textContent = '连接中...';
+
+      // append user message
+      addMessage('user', prompt);
+      // prepare assistant bubble
+      const assistantBubble = addMessage('assistant', '');
+      let full = '';
+
+      const url = '/api/chat/stream?sessionId=' + encodeURIComponent(sessionId) + '&prompt=' + encodeURIComponent(prompt);
+      es = new EventSource(url);
+
+      es.addEventListener('token', (e) => {
+        assistantBubble.textContent += e.data;
+        full += e.data;
+        // keep scrolled to bottom
+        const box = document.getElementById('messages');
+        box.scrollTop = box.scrollHeight;
+      });
+      es.addEventListener('done', () => {
+        statusEl.textContent = '完成';
+        document.getElementById('final').textContent = full; // show complete response separately
+        cleanupEventSource();
+        document.getElementById('copy').disabled = !full;
+      });
+      es.addEventListener('error', (e) => {
+        statusEl.textContent = '发生错误，连接关闭';
+        console.error('SSE error', e);
+        cleanupEventSource();
+      });
+      es.onopen = () => { statusEl.textContent = '已连接，正在生成...'; };
+    }
+
+    function stopStream() {
+      cleanupEventSource();
+      document.getElementById('status').textContent = '已手动停止';
+    }
+
+    function cleanupEventSource() {
+      const startBtn = document.getElementById('start');
+      const stopBtn = document.getElementById('stop');
+      if (es) { try { es.close(); } catch (_) {} es = null; }
+      startBtn.disabled = false; stopBtn.disabled = true;
+    }
+
+    async function newChat() {
+      // optional: clear server memory of old session
+      try {
+        await fetch('/api/chat/clear?sessionId=' + encodeURIComponent(sessionId), { method: 'POST' });
+      } catch (_) {}
+      sessionId = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : (Date.now() + '-' + Math.random().toString(16).slice(2));
+      localStorage.setItem('sessionId', sessionId);
+
+      // reset UI
+      document.getElementById('messages').innerHTML = '';
+      document.getElementById('final').textContent = '';
+      document.getElementById('status').textContent = '新会话已创建';
+      document.getElementById('copy').disabled = true;
+    }
+
+    async function copyFinal() {
+      const text = document.getElementById('final').textContent || '';
+      if (!text) return;
+      try {
+        await navigator.clipboard.writeText(text);
+        const old = document.getElementById('copy').textContent;
+        document.getElementById('copy').textContent = '已复制';
+        setTimeout(() => document.getElementById('copy').textContent = old, 1200);
+      } catch (e) { console.warn('copy failed', e); }
+    }
+  </script>
+  <meta name="color-scheme" content="dark light">
+  <link rel="icon" href="data:,">
+</head>
+<body>
+  <header>
+    <div class="bar">
+      <h1>LangChain4j + Spring Boot + Ollama (qwen3:4b)</h1>
+      <div class="tools">
+        <button class="btn" onclick="switchTheme()">主题</button>
+        <button class="btn" onclick="newChat()">新会话</button>
+      </div>
+    </div>
+  </header>
+  <main>
+    <section class="chat">
+      <div class="msgs" id="messages"></div>
+      <div class="status" id="status">未连接</div>
+      <div class="composer">
+        <div class="row">
+          <textarea id="prompt" placeholder="例如：请用 3 句话介绍一下你自己"></textarea>
+        </div>
+        <div class="row">
+          <button id="start" class="btn primary" onclick="startStream()">发送并流式生成</button>
+          <button id="stop" class="btn danger" onclick="stopStream()" disabled>停止</button>
+          <button id="copy" class="btn" onclick="copyFinal()" disabled>复制完整结果</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="final">
+      <h3>完整响应</h3>
+      <pre id="final"></pre>
+    </section>
+
+    <section class="chat" style="margin-top: 16px;">
+      <div class="msgs" id="agentLogs" style="font-family: var(--mono);"></div>
+      <div class="status" id="agentStatus">智能体未运行</div>
+      <div class="composer">
+        <div class="row">
+          <textarea id="task" placeholder="在此输入一个更复杂的任务（智能体将规划并逐步执行）"></textarea>
+        </div>
+        <div class="row">
+          <button id="agentStart" class="btn primary" onclick="startAgent()">运行智能体</button>
+          <button id="agentStop" class="btn danger" onclick="stopAgent()" disabled>停止</button>
+          <button id="agentCopy" class="btn" onclick="copyAgentResult()" disabled>复制最终结果</button>
+          <button id="agentExport" class="btn" onclick="exportAgentReport()">导出执行报告</button>
+        </div>
+        <div class="row" style="gap:16px; flex-wrap: wrap;">
+          <label><input type="checkbox" id="toolFile" checked> 启用文件工具</label>
+          <label><input type="checkbox" id="toolShell" checked> 启用Shell工具</label>
+          <label>温度 <input type="number" id="temp" min="0" max="2" step="0.1" value="0.7" style="width:80px"> </label>
+          <label><input type="checkbox" id="autoConfirm"> 高危命令自动允许（默认需要确认）</label>
+        </div>
+        <div class="row">
+          <textarea id="systemPrompt" placeholder="可选：系统提示词（将影响规划、反思、最终回答风格）"></textarea>
+        </div>
+      </div>
+    </section>
+    <section class="final">
+      <h3>智能体最终结果</h3>
+      <pre id="agentResult"></pre>
+    </section>
+  </main>
+  <script>
+    document.getElementById('prompt').value = '你好，请简要自我介绍，并说明你的能力。';
+    document.getElementById('task').value = '在项目根目录创建一个名为 NOTES.md 的文件，写入一段 50 字以内的自述，然后列出项目根目录。';
+
+    let agentEs = null;
+    function logAgent(kind, data) {
+      const box = document.getElementById('agentLogs');
+      const row = document.createElement('div');
+      row.className = 'msg assistant';
+      const bubble = document.createElement('div');
+      bubble.className = 'bubble';
+      bubble.textContent = '[' + kind + '] ' + data;
+      row.appendChild(bubble);
+      box.appendChild(row);
+      box.scrollTop = box.scrollHeight;
+    }
+    function startAgent() {
+      const task = document.getElementById('task').value.trim();
+      if (!task) { alert('请输入任务'); return; }
+      const status = document.getElementById('agentStatus');
+      const startBtn = document.getElementById('agentStart');
+      const stopBtn = document.getElementById('agentStop');
+      const copyBtn = document.getElementById('agentCopy');
+      document.getElementById('agentLogs').innerHTML = '';
+      document.getElementById('agentResult').textContent = '';
+      status.textContent = '连接中...';
+      startBtn.disabled = true; stopBtn.disabled = false; copyBtn.disabled = true;
+
+      // collect options
+      const tools = [];
+      if (document.getElementById('toolFile').checked) tools.push('file');
+      if (document.getElementById('toolShell').checked) tools.push('shell');
+      const temperature = document.getElementById('temp').value;
+      const systemPrompt = document.getElementById('systemPrompt').value;
+      const autoConfirm = document.getElementById('autoConfirm').checked;
+
+      const params = new URLSearchParams({
+        task, sessionId,
+        tools: tools.join(','),
+        temperature,
+        systemPrompt,
+        autoConfirm
+      });
+
+      const url = '/api/agent/stream?' + params.toString();
+      agentEs = new EventSource(url);
+      const on = (name, fn) => agentEs.addEventListener(name, (e) => fn(e.data));
+      on('plan', d => logAgent('plan', d));
+      on('step', d => logAgent('step', d));
+      on('thought', d => logAgent('thought', d));
+      on('action', d => logAgent('action', d));
+      on('observation', d => logAgent('observation', d));
+      on('reflection', d => logAgent('reflection', d));
+      on('result', d => { document.getElementById('agentResult').textContent = d; copyBtn.disabled = false; });
+      on('judge', d => logAgent('judge', d));
+      on('confirm', d => handleConfirm(d));
+      on('done', () => { status.textContent = '完成'; cleanupAgentEs(); });
+      on('error', d => { status.textContent = '发生错误：' + d; cleanupAgentEs(); });
+      agentEs.onopen = () => { status.textContent = '已连接，智能体正在执行...'; };
+    }
+    function stopAgent() {
+      cleanupAgentEs();
+      document.getElementById('agentStatus').textContent = '已停止';
+    }
+    function cleanupAgentEs() {
+      const startBtn = document.getElementById('agentStart');
+      const stopBtn = document.getElementById('agentStop');
+      if (agentEs) { try { agentEs.close(); } catch(_){} agentEs = null; }
+      startBtn.disabled = false; stopBtn.disabled = true;
+    }
+    async function copyAgentResult() {
+      const text = document.getElementById('agentResult').textContent || '';
+      if (!text) return;
+      try { await navigator.clipboard.writeText(text); } catch(_){}
+    }
+    function exportAgentReport() {
+      const logs = Array.from(document.querySelectorAll('#agentLogs .bubble')).map(n => n.textContent).join('\n');
+      const result = document.getElementById('agentResult').textContent || '';
+      const content = [
+        'Agent Run Report',
+        'Time: ' + new Date().toLocaleString(),
+        '',
+        '=== Streamed Events ===',
+        logs,
+        '',
+        '=== Final Result ===',
+        result
+      ].join('\n');
+      const blob = new Blob([content], {type: 'text/plain;charset=utf-8'});
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'agent-run-report.txt';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(a.href);
+    }
+
+    async function handleConfirm(data) {
+      // data: {token, command}
+      try {
+        const obj = JSON.parse(data);
+        const ok = window.confirm('检测到高危命令，是否允许执行？\n' + obj.command);
+        await fetch('/api/agent/confirm?token=' + encodeURIComponent(obj.token) + '&allow=' + ok);
+        logAgent('confirm', (ok ? 'allowed: ' : 'rejected: ') + obj.command);
+      } catch (e) {
+        console.warn('confirm parse failed', e);
+      }
+    }
+  </script>
+</body>
+</html>

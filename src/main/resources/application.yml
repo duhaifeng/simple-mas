@@ -1,0 +1,32 @@
+server:
+  port: 8080
+
+logging:
+  level:
+    root: info
+    com.example.mas: info
+
+ollama:
+  base-url: http://127.0.0.1:11434
+  model: qwen3:14b
+  # temperature: 0.7
+
+# 可选：文件工具根目录与写入控制
+tools:
+  fs:
+    # root: ./   # 默认为当前工作目录
+    allowWrite: true
+
+# 模型行为配置
+model:
+  behavior:
+    # 为所有系统提示词增加前缀（可为空）
+    systemPromptPrefix: ""
+    # Qwen3 无思考指令控制
+    qwenNoThinkEnabled: true
+    qwenNoThinkToken: "/no_think"
+    # 默认系统提示词
+    assistantSystem: "You are a helpful assistant."
+    reactDeciderSystem: "You are a ReAct agent deciding the next action."
+    reflectorSystem: "You are a critical thinker reflecting on the previous observation."
+    judgeSystem: "You are a strict evaluator."
